@@ -40,26 +40,33 @@ app.get('/', (req, res) => {
 });
 
 // --- Message Handlers ---
+
 function handleMessage(ws, message) {
     switch (message.type) {
         case 'get-rooms':
             sendRoomList(ws);
             break;
+
         case 'join-room':
             joinRoom(ws, message);
             break;
+
         case 'leave-room':
             leaveRoom(ws);
             break;
+
         case 'video-frame':
             broadcastToRoom(ws, message, 'video-frame');
             break;
+
         case 'audio-chunk':
             broadcastToRoom(ws, message, 'audio-chunk');
             break;
+
         case 'text-message':
             broadcastToRoom(ws, message, 'text-message');
             break;
+
         default:
             console.log('Unknown message type:', message.type);
     }
@@ -67,48 +74,86 @@ function handleMessage(ws, message) {
 
 function sendRoomList(ws) {
     const roomList = [];
-    rooms.forEach((users, roomId) => {
-        roomList.push({ roomId, userCount: users.size });
+
+    rooms.forEach((roomData, roomId) => {
+        roomList.push({
+            roomId: roomId,
+            userCount: roomData.users.size,
+            hasPassword: roomData.password !== ""
+        });
     });
-    send(ws, { type: 'room-list', data: roomList });
+
+    send(ws, {
+        type: 'room-list',
+        data: roomList
+    });
 }
 
 function joinRoom(ws, message) {
-    const { roomId, userId, userName } = message;
+    const { roomId, userId, userName, password = "" } = message;
 
+    // Create room if it doesn't exist
     if (!rooms.has(roomId)) {
-        rooms.set(roomId, new Set());
-        console.log(`Room created: ${roomId}`);
+        rooms.set(roomId, {
+            users: new Set(),
+            password: password // First user sets the password
+        });
+        console.log(`Room created: ${roomId}${password ? ' (password protected)' : ''}`);
     }
 
-    const room = rooms.get(roomId);
-    if (room.size >= 5) {
-        send(ws, { type: 'error', data: 'Room is full' });
+    const roomData = rooms.get(roomId);
+
+    // Check password
+    if (roomData.password !== "" && roomData.password !== password) {
+        send(ws, {
+            type: 'join-error',
+            data: 'Incorrect password'
+        });
+        console.log(`User ${userName} failed to join room ${roomId}: wrong password`);
         return;
     }
 
-    room.add(ws);
+    // Check room capacity (max 5 users)
+    if (roomData.users.size >= 5) {
+        send(ws, {
+            type: 'join-error',
+            data: 'Room is full'
+        });
+        console.log(`User ${userName} failed to join room ${roomId}: room full`);
+        return;
+    }
+
+    // Add user to room
+    roomData.users.add(ws);
     users.set(ws, { userId, userName, roomId });
 
     console.log(`User ${userName} joined room ${roomId}`);
 
-    send(ws, { type: 'joined-room', roomId });
-
-    broadcastToRoomExcept(ws, roomId, {
-        type: 'user-joined',
-        userId,
-        data: { userId, userName },
+    // Notify user they joined successfully
+    send(ws, {
+        type: 'joined-room',
+        roomId: roomId
     });
 
-    // Send existing users to new user
-    room.forEach((client) => {
+    // Notify other users in the room
+    broadcastToRoomExcept(ws, roomId, {
+        type: 'user-joined',
+        userId: userId,
+        data: { userId, userName }
+    });
+
+    // Send existing users to the new user
+    roomData.users.forEach((client) => {
         if (client !== ws && client.readyState === WebSocket.OPEN) {
             const existingUser = users.get(client);
             if (existingUser) {
                 send(ws, {
                     type: 'user-joined',
                     userId: existingUser.userId,
-                    data: existingUser,
+                    data: {
+                        userId: existingUser.userId,
+                        userName: existingUser.userName
+                    }
                 });
             }
         }
@@ -118,16 +163,27 @@ function joinRoom(ws, message) {
 function leaveRoom(ws) {
     const user = users.get(ws);
     if (!user) return;
+
     const { userId, roomId } = user;
-    const room = rooms.get(roomId);
-    if (room) {
-        room.delete(ws);
-        broadcastToRoom(ws, { type: 'user-left', roomId, userId }, 'user-left');
-        if (room.size === 0) {
+    const roomData = rooms.get(roomId);
+
+    if (roomData) {
+        roomData.users.delete(ws);
+
+        // Notify others in room
+        broadcastToRoom(ws, {
+            type: 'user-left',
+            roomId: roomId,
+            userId: userId
+        }, 'user-left');
+
+        // Delete room if empty
+        if (roomData.users.size === 0) {
             rooms.delete(roomId);
             console.log(`Room deleted: ${roomId}`);
         }
     }
+
     users.delete(ws);
     console.log(`User ${userId} left room ${roomId}`);
 }
@@ -140,16 +196,20 @@ function handleDisconnect(ws) {
 function broadcastToRoom(ws, message, type) {
     const user = users.get(ws);
     if (!user) return;
+
     const { roomId, userId } = user;
-    const room = rooms.get(roomId);
-    if (!room) return;
+    const roomData = rooms.get(roomId);
+
+    if (!roomData) return;
+
     const broadcastMessage = {
-        type,
-        roomId,
-        userId,
-        data: message.data,
+        type: type,
+        roomId: roomId,
+        userId: userId,
+        data: message.data
     };
-    room.forEach((client) => {
+
+    roomData.users.forEach((client) => {
         if (client !== ws && client.readyState === WebSocket.OPEN) {
             send(client, broadcastMessage);
         }
@@ -157,9 +217,10 @@ function broadcastToRoom(ws, message, type) {
 }
 
 function broadcastToRoomExcept(ws, roomId, message) {
-    const room = rooms.get(roomId);
-    if (!room) return;
-    room.forEach((client) => {
+    const roomData = rooms.get(roomId);
+    if (!roomData) return;
+
+    roomData.users.forEach((client) => {
         if (client !== ws && client.readyState === WebSocket.OPEN) {
             send(client, message);
         }
@@ -172,7 +233,7 @@ function send(ws, message) {
     }
 }
 
-// --- Graceful Shutdown ---
+// Cleanup on server shutdown
 process.on('SIGINT', () => {
     console.log('\nClosing server...');
     wss.close(() => {
